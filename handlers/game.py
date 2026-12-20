@@ -1,3 +1,4 @@
+import html
 import random
 
 from aiogram import Router, F
@@ -280,6 +281,16 @@ async def my_houses_page_cb(query: CallbackQuery):
         await query.answer(f"❌ {e}", show_alert=True)
 
 
+async def _reply_listing_info(message: Message, caption: str, photo_url: str = "") -> None:
+    if photo_url:
+        try:
+            await message.answer_photo(photo_url, caption=caption, parse_mode="HTML")
+            return
+        except Exception:
+            pass
+    await message.reply(caption, parse_mode="HTML")
+
+
 @router.message(Command("авто_инфо", prefix="!/"))
 async def cmd_vehicle_info(message: Message):
     args = message.text.split(maxsplit=1)
@@ -299,15 +310,15 @@ async def cmd_vehicle_info(message: Message):
     if v["owner_telegram_id"]:
         owner_user = await get_user_by_telegram_id(v["owner_telegram_id"])
         owner = f"Владелец: {get_user_display(owner_user)}"
-    await message.reply(
-        f"🚗 <b>{v['year']} {v['make']} {v['model']}</b>\n"
-        f"📍 {v['city']}, WI\n"
+    caption = (
+        f"🚗 <b>{v['year']} {html.escape(str(v['make']))} {html.escape(str(v['model']))}</b>\n"
+        f"📍 {html.escape(str(v['city']))}, WI\n"
         f"💰 ${v['price']:,} | {v['miles']:,} миль\n"
-        f"🆔 VIN: {v['vin']}\n"
-        f"🔑 Номера: {v['license_plate']}\n"
-        f"📌 Статус: {owner}",
-        parse_mode="HTML",
+        f"🆔 VIN: {html.escape(str(v['vin']))}\n"
+        f"🔑 Номера: {html.escape(str(v['license_plate']))}\n"
+        f"📌 Статус: {html.escape(str(owner))}"
     )
+    await _reply_listing_info(message, caption, v.get("photo_url") or "")
 
 
 @router.message(Command("купить", prefix="!/"))
@@ -749,15 +760,15 @@ async def cmd_house_info(message: Message):
         owner = f"Владелец: {get_user_display(owner_user)}"
     nb = h.get("neighborhood", "")
     emoji = NEIGHBORHOOD_EMOJIS.get(nb, "🏠")
-    await message.reply(
-        f"🏠 <b>{h['type_name']}</b>\n"
-        f"{emoji} <b>{nb}</b>\n"
+    caption = (
+        f"🏠 <b>{html.escape(str(h['type_name']))}</b>\n"
+        f"{emoji} <b>{html.escape(str(nb))}</b>\n"
         f"💰 ${h['price']:,}\n"
         f"🛏 {h['bedrooms']} спальни | 🛁 {h['bathrooms']} ванны | 📐 {h['sqft']:,} кв.футов\n"
-        f"📝 {h['description'] or ''}\n"
-        f"📌 Статус: {owner}",
-        parse_mode="HTML",
+        f"📝 {html.escape(str(h['description'] or ''))}\n"
+        f"📌 Статус: {html.escape(str(owner))}"
     )
+    await _reply_listing_info(message, caption, h.get("photo_url") or "")
 
 
 @router.message(Command("купить_дом", prefix="!/"))

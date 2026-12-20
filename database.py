@@ -5,8 +5,8 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-DATABASE_URL = os.getenv("DATABASE_URL")
-DATABASE_FILE = "bank.db"
+DATABASE_URL = os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL") or os.getenv("POSTGRESQL_URL")
+DATABASE_FILE = os.getenv("DATABASE_FILE", os.getenv("SQLITE_PATH", "bank.db"))
 
 _is_pg = DATABASE_URL is not None
 _pg_pool = None
@@ -18,7 +18,10 @@ async def _init_pg_pool(retries=5, delay=3):
     global _pg_pool
     for attempt in range(1, retries + 1):
         try:
-            _pg_pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5, command_timeout=10)
+            _pg_pool = await asyncpg.create_pool(
+                DATABASE_URL, min_size=0, max_size=5,
+                max_inactive_connection_lifetime=60, command_timeout=30,
+            )
             logger.info("PostgreSQL подключён успешно (попытка %d)", attempt)
             return True
         except Exception as e:
@@ -53,6 +56,67 @@ async def close_conn():
     if _pg_pool is not None:
         await _pg_pool.close()
         _pg_pool = None
+
+
+async def get_db_backup_bytes() -> bytes:
+    """Return current DB as bytes for backup (SQLite file or PostgreSQL dump-like SQL)."""
+    if not _is_pg:
+        import sqlite3
+        import io
+        src_path = DATABASE_FILE
+        if not os.path.exists(src_path):
+            return b""
+        src = sqlite3.connect(src_path)
+        try:
+            buf = io.StringIO()
+            for line in src.iterdump():
+                buf.write(line + "\n")
+            return buf.getvalue().encode("utf-8")
+        finally:
+            src.close()
+
+    # PostgreSQL: simple SQL dump (schema + data) for portability
+    conn = await get_conn()
+    try:
+        lines = []
+        lines.append("-- Bank RP Bot PostgreSQL backup")
+        lines.append("BEGIN;")
+        tables = await conn.fetch(
+            """
+            SELECT table_name
+            FROM information_schema.tables
+            WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+            ORDER BY table_name
+            """
+        )
+        for t in tables:
+            name = t["table_name"]
+            rows = await conn.fetch(f'SELECT * FROM "{name}"')
+            if not rows:
+                continue
+            cols = list(rows[0].keys())
+            col_list = ", ".join('"' + c.replace('"', '""') + '"' for c in cols)
+            for row in rows:
+                vals = []
+                for c in cols:
+                    v = row[c]
+                    if v is None:
+                        vals.append("NULL")
+                    elif isinstance(v, bool):
+                        vals.append("TRUE" if v else "FALSE")
+                    elif isinstance(v, (int, float)):
+                        vals.append(str(v))
+                    elif isinstance(v, (bytes, bytearray)):
+                        vals.append("'\\x" + bytes(v).hex() + "'")
+                    else:
+                        s = str(v).replace("'", "''")
+                        vals.append("'" + s + "'")
+                lines.append(f'INSERT INTO "{name}" ({col_list}) VALUES ({", ".join(vals)}) ON CONFLICT DO NOTHING;')
+        lines.append("COMMIT;")
+        return ("\n".join(lines) + "\n").encode("utf-8")
+    finally:
+        await conn.close()
+
 
 
 async def init_db():
@@ -126,7 +190,7 @@ async def init_db():
             await conn.execute("ALTER TABLE deposits ADD COLUMN duration_days INTEGER DEFAULT 30")
         except Exception:
             pass
-        for col, default in (("color", "''"), ("rarity", "'common'")):
+        for col, default in (("color", "''"), ("rarity", "'common'"), ("photo_url", "''")):
             try:
                 await conn.execute(f"ALTER TABLE vehicles ADD COLUMN {col} TEXT DEFAULT {default}")
             except Exception:
@@ -249,6 +313,7 @@ async def init_db():
                 license_plate TEXT NOT NULL,
                 color TEXT DEFAULT '',
                 rarity TEXT DEFAULT 'common',
+                photo_url TEXT DEFAULT '',
                 owner_telegram_id BIGINT,
                 org_id BIGINT DEFAULT NULL,
                 status TEXT DEFAULT 'available',
@@ -424,6 +489,7 @@ async def init_db():
             await conn.execute("ALTER TABLE user_jobs ADD COLUMN IF NOT EXISTS last_payout TIMESTAMP")
         except Exception:
             pass
+        await conn.close()
     else:
         try:
             await conn.executescript("""
@@ -498,6 +564,7 @@ async def init_db():
                     license_plate TEXT NOT NULL,
                     color TEXT DEFAULT '',
                     rarity TEXT DEFAULT 'common',
+                    photo_url TEXT DEFAULT '',
                     owner_telegram_id INTEGER,
                     org_id INTEGER DEFAULT NULL,
                     status TEXT DEFAULT 'available',
@@ -687,7 +754,7 @@ async def init_db():
             except Exception:
                 pass
             # Migration: add chat_id, rent columns to vehicles
-            for col in ("chat_id INTEGER DEFAULT 0", "rent_price INTEGER DEFAULT 0", "tenant_telegram_id INTEGER", "rent_paid_at TEXT", "rent_missed_days INTEGER DEFAULT 0"):
+            for col in ("chat_id INTEGER DEFAULT 0", "rent_price INTEGER DEFAULT 0", "tenant_telegram_id INTEGER", "rent_paid_at TEXT", "rent_missed_days INTEGER DEFAULT 0", "photo_url TEXT DEFAULT ''"):
                 try:
                     await conn.execute(f"ALTER TABLE vehicles ADD COLUMN {col}")
                     await conn.commit()
@@ -1297,7 +1364,8 @@ async def is_listing_posted(guid: str) -> bool:
             return row is not None
         else:
             cursor = await conn.execute("SELECT 1 FROM posted_listings WHERE guid = ?", (guid,))
-            return cursor.fetchone() is not None
+            row = await cursor.fetchone()
+            return row is not None
     finally:
         await conn.close()
 
@@ -1331,7 +1399,8 @@ async def is_model_recently_posted(make: str, model: str, hours: int = 48) -> bo
                 "AND posted_at > datetime('now', ?)",
                 (make, model, f'-{hours} hours'),
             )
-            return cursor.fetchone() is not None
+            row = await cursor.fetchone()
+            return row is not None
     finally:
         await conn.close()
 
@@ -1467,24 +1536,71 @@ async def set_config(key: str, value: str) -> None:
         await conn.close()
 
 
+async def register_bot_chat(chat_id: int, chat_type: str = "", title: str = "") -> None:
+    """Сохраняет чат, где работает бот, для авто-анонсов обновлений."""
+    safe_title = (title or "").replace("\n", " ").replace("\r", " ")[:200]
+    await set_config(f"known_chat:{int(chat_id)}", f"{chat_type}|{safe_title}")
+
+
+async def get_known_chat_ids() -> list[int]:
+    """Возвращает все известные чаты: обращения к боту, постеры и poster_chats."""
+    chat_ids: set[int] = set()
+    conn = await get_conn()
+    try:
+        if _is_pg:
+            rows = await conn.fetch("SELECT key, value FROM config")
+        else:
+            cursor = await conn.execute("SELECT key, value FROM config")
+            rows = await cursor.fetchall()
+
+        def _add(raw: object) -> None:
+            text = str(raw).strip()
+            if not text:
+                return
+            try:
+                chat_ids.add(int(text))
+            except (TypeError, ValueError):
+                pass
+
+        for row in rows:
+            row_d = dict(row)
+            key = str(row_d.get("key") or "")
+            value = str(row_d.get("value") or "")
+            if key.startswith("known_chat:"):
+                _add(key.split(":", 1)[1])
+            elif key == "poster_chats":
+                for part in value.split(","):
+                    _add(part)
+            elif key.startswith("poster_"):
+                if ":" in key:
+                    suffix = key.rsplit(":", 1)[1]
+                    if suffix.lstrip("-").isdigit():
+                        _add(suffix)
+                if "_channel:" in key:
+                    _add(value)
+    finally:
+        await conn.close()
+    return sorted(chat_ids)
+
+
 async def create_vehicle(make: str, model: str, year: int, price: int, miles: int,
                          city: str, vin: str, license_plate: str,
                          color: str = "", rarity: str = "common", chat_id: int = 0,
-                         rent_price: int = 0) -> int:
+                         rent_price: int = 0, photo_url: str = "") -> int:
     conn = await get_conn()
     try:
         if _is_pg:
             row = await conn.fetchrow(
-                "INSERT INTO vehicles (make, model, year, price, miles, city, vin, license_plate, color, rarity, chat_id, rent_price) "
-                "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id",
-                make, model, year, price, miles, city, vin, license_plate, color, rarity, chat_id, rent_price,
+                "INSERT INTO vehicles (make, model, year, price, miles, city, vin, license_plate, color, rarity, chat_id, rent_price, photo_url) "
+                "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id",
+                make, model, year, price, miles, city, vin, license_plate, color, rarity, chat_id, rent_price, photo_url,
             )
             return row["id"]
         else:
             cursor = await conn.execute(
-                "INSERT INTO vehicles (make, model, year, price, miles, city, vin, license_plate, color, rarity, chat_id, rent_price) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (make, model, year, price, miles, city, vin, license_plate, color, rarity, chat_id, rent_price),
+                "INSERT INTO vehicles (make, model, year, price, miles, city, vin, license_plate, color, rarity, chat_id, rent_price, photo_url) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (make, model, year, price, miles, city, vin, license_plate, color, rarity, chat_id, rent_price, photo_url),
             )
             await conn.commit()
             return cursor.lastrowid

@@ -1,6 +1,8 @@
 import asyncio
+import html
 import logging
 import random
+import re
 import time
 
 from database import (
@@ -13,6 +15,7 @@ from database import (
     get_all_business_types, create_business_listing,
     process_business_profit_tick,
 )
+from wiki_data import fetch_wiki_car_candidates, fetch_wiki_houses, download_image
 
 logger = logging.getLogger(__name__)
 
@@ -2091,7 +2094,139 @@ def generate_car(target_rarity: str | None = None) -> dict | None:
     return generate_car()
 
 
+# ── Автомобили с вики Greenville (Fandom Category:Vehicles) ──────────────
 
+_WIKI_CAR_RARITY_MULT = {"common": 1.0, "rare": 1.35, "legendary": 2.2}
+
+
+def _wiki_car_pool(make: str, model: str, year: int) -> str:
+    pool = CAR_POOL.get((make, model))
+    if pool:
+        return pool
+    if make in LICENSED_BRANDS:
+        return "licensed"
+    if year >= 2022:
+        return "premium"
+    if year >= 2016:
+        return "mid"
+    if year < 1990:
+        return "budget"
+    return "mid"
+
+
+def build_wiki_car(candidate: dict) -> dict | None:
+    """Собирает автомобиль для лота из данных страницы Fandom Category:Vehicles."""
+    make = str(candidate.get("make") or "").strip()
+    model = str(candidate.get("model") or "").strip()
+    try:
+        year = int(candidate.get("year") or 0)
+    except (TypeError, ValueError):
+        year = 0
+    if not make or not model or not (1900 <= year <= 2030):
+        return None
+
+    rarity = random.choices(["common", "rare", "legendary"], weights=[76, 20, 4])[0]
+    pool = _wiki_car_pool(make, model, year)
+    base = POOL_BASE_PRICE.get(pool, 25000)
+    year_factor = max(0.5, 1.0 + (year - 2000) * 0.02)
+    base_value = int(base * year_factor)
+    variance = max(1000, int(base_value * 0.15))
+    price = int((base_value + random.randint(-variance, variance)) * _WIKI_CAR_RARITY_MULT[rarity])
+    price = max(500, min(price, 5_000_000))
+
+    miles = random.randint(500, 180_000)
+    city = random.choice(WI_CITIES_RU)
+    color = random.choice(COLORS)
+    condition = random.choice(CONDITIONS)
+    features = random.sample(FEATURES, k=random.randint(3, 6))
+    lot_title = random.choice(TITLES)
+    desc = (
+        f"{color.lower()} {make} {model} {year}, {miles:,} миль. {condition.capitalize()}, "
+        f"{' • '.join(features)}. {lot_title.capitalize()}. Данные и фото: Greenville Wiki."
+    )
+    vin = "".join(random.choices("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", k=17))
+    license_plate = f"{''.join(random.choices('ABCDEFGHIJKLMNOPQRSTUVWXYZ', k=3))}-{random.randint(100,999)}"
+    rent_price = max(100, int(price * random.uniform(0.005, 0.015)) // 100 * 100)
+    raw_title = str(candidate.get("title") or f"{year} {make} {model}").strip().lower()
+    guid = "wiki_car:" + re.sub(r"\s+", "_", raw_title)
+
+    return {
+        "make": make,
+        "model": model,
+        "year": year,
+        "miles": miles,
+        "price": price,
+        "city": city,
+        "description": desc,
+        "vin": vin,
+        "license_plate": license_plate,
+        "color": color,
+        "rarity": rarity,
+        "rent_price": rent_price,
+        "guid": guid,
+        "photo_url": str(candidate.get("photo_url") or ""),
+        "wiki_url": str(candidate.get("wiki_url") or ""),
+    }
+
+
+async def pick_wiki_car(limit: int = 16, skip_recent: bool = True) -> dict | None:
+    try:
+        candidates = await fetch_wiki_car_candidates(limit=limit)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Wiki cars unavailable: %s", exc)
+        return None
+    if not candidates:
+        return None
+    random.shuffle(candidates)
+    for candidate in candidates:
+        if not candidate.get("photo_url"):
+            continue
+        car = build_wiki_car(candidate)
+        if not car:
+            continue
+        if await is_listing_posted(car["guid"]):
+            continue
+        if skip_recent:
+            try:
+                if await is_model_recently_posted(car["make"], car["model"], hours=72):
+                    continue
+            except Exception:
+                pass
+        return car
+    return None
+
+
+async def send_listing_card(bot, chat_id: int, caption: str, photo_url: str = "",
+                            message_thread_id: int | None = None) -> None:
+    """Отправляет лот с фото из вики; если фото не принято — текстом."""
+    if photo_url:
+        photo_args = {
+            "chat_id": chat_id,
+            "photo": photo_url,
+            "caption": caption,
+            "parse_mode": "HTML",
+        }
+        if message_thread_id:
+            photo_args["message_thread_id"] = message_thread_id
+        try:
+            await bot.send_photo(**photo_args)
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("send_photo по URL не удалось (%s): %s", chat_id, exc)
+            data = await download_image(photo_url)
+            if data:
+                try:
+                    from aiogram.types import BufferedInputFile
+                    photo_args["photo"] = BufferedInputFile(data, filename="greenville_wiki.jpg")
+                    await bot.send_photo(**photo_args)
+                    return
+                except Exception as exc2:  # noqa: BLE001
+                    logger.warning("send_photo файлом не удалось (%s): %s", chat_id, exc2)
+
+    send_args = {"chat_id": chat_id, "text": caption, "parse_mode": "HTML"}
+    if message_thread_id:
+        send_args["message_thread_id"] = message_thread_id
+    await bot.send_message(**send_args)
 
 
 def format_caption(car: dict, vehicle_id: int) -> str:
@@ -2100,17 +2235,21 @@ def format_caption(car: dict, vehicle_id: int) -> str:
     rent_line = f"\n🔑 ${car.get('rent_price', 0):,}/день в аренду" if car.get("rent_price", 0) > 0 else ""
     title = get_car_title(car["make"], car["model"])
     real_brand = get_real_brand(car["make"])
+    title_safe = html.escape(str(title))
     lines = [
-        f"🚗 <b>{car['year']} {title}</b>",
-        f"📍 {car['city']}, WI",
+        f"🚗 <b>{car['year']} {title_safe}</b>",
+        f"📍 {html.escape(str(car['city']))}, WI",
         f"💰 ${car['price']:,} | {car['miles']:,} миль{rent_line}",
-        f"🎨 {car['color']}",
+        f"🎨 {html.escape(str(car['color']))}",
         f"🆔 Лот: <b>#{vehicle_id}</b>{rarity_line}",
     ]
     if car["make"] in LICENSED_BRANDS:
         lines.append("✅ Лицензионный дилер")
-    if real_brand and real_brand != "Fictional":
-        lines.append(f"📸 {real_brand} {car['model']} (фото для примера)")
+    if car.get("wiki_url"):
+        lines.append(f'📚 <a href="{html.escape(str(car["wiki_url"]), quote=True)}">Фото и характеристики на вики Greenville</a>')
+    elif real_brand and real_brand != "Fictional":
+        example = html.escape(f"{real_brand} {car['model']}")
+        lines.append(f"📸 {example} (фото для примера)")
     else:
         lines.append("📸 Фото для примера")
     return "\n".join(lines)
@@ -2124,14 +2263,12 @@ async def send_car(bot, chat_id: int, car: dict, message_thread_id: int | None =
         car["make"], car["model"], car["year"], car["price"],
         car["miles"], car["city"], car["vin"], car["license_plate"],
         car["color"], car["rarity"], chat_id, car.get("rent_price", 0),
+        car.get("photo_url", ""),
     )
     caption = format_caption(car, vehicle_id)
 
     try:
-        send_args = {"chat_id": chat_id, "text": caption, "parse_mode": "HTML"}
-        if message_thread_id:
-            send_args["message_thread_id"] = message_thread_id
-        await bot.send_message(**send_args)
+        await send_listing_card(bot, chat_id, caption, car.get("photo_url", ""), message_thread_id)
 
         await mark_listing_posted(car["guid"])
         return True
@@ -2153,6 +2290,17 @@ async def post_new_car(bot, chat_id: int, message_thread_id: int | None = None) 
     last_luxury = float(last_luxury_raw) if last_luxury_raw else 0.0
     force_luxury = (time.time() - last_luxury) > 86400
 
+    # Основной источник — Category:Vehicles на вики Greenville (с фото).
+    wiki_car = await pick_wiki_car(limit=16, skip_recent=True)
+    if wiki_car is not None:
+        result = await send_car(bot, chat_id, wiki_car, message_thread_id)
+        if result:
+            await mark_model_posted(wiki_car["make"], wiki_car["model"])
+            if force_luxury:
+                await set_config(last_luxury_key, str(time.time()))
+        return result
+
+    # Резерв, если вики временно недоступна.
     for _ in range(50):
         if force_luxury:
             target_rarity = random.choices(["rare", "legendary"], weights=[20, 12])[0]
@@ -2175,18 +2323,16 @@ async def post_new_car(bot, chat_id: int, message_thread_id: int | None = None) 
 
 
 async def force_post_one(bot, chat_id: int, message_thread_id: int | None = None) -> str:
-    car = generate_car()
+    car = await pick_wiki_car(limit=16, skip_recent=False) or generate_car()
     vehicle_id = await create_vehicle(
         car["make"], car["model"], car["year"], car["price"],
         car["miles"], car["city"], car["vin"], car["license_plate"],
         car["color"], car["rarity"], chat_id, car.get("rent_price", 0),
+        car.get("photo_url", ""),
     )
     caption = format_caption(car, vehicle_id)
     try:
-        send_args = {"chat_id": chat_id, "text": caption, "parse_mode": "HTML"}
-        if message_thread_id:
-            send_args["message_thread_id"] = message_thread_id
-        await bot.send_message(**send_args)
+        await send_listing_card(bot, chat_id, caption, car.get("photo_url", ""), message_thread_id)
 
         await mark_listing_posted(car["guid"])
         await mark_model_posted(car["make"], car["model"])
@@ -2299,15 +2445,84 @@ def generate_house() -> dict:
     }
 
 
+# ── Дома с вики Greenville (Fandom Houses) ──────────────────────────────
+
+def build_wiki_house(wiki_house: dict) -> dict | None:
+    """Собирает лот дома из распарсенной страницы Houses на Fandom."""
+    try:
+        ht_id = int(wiki_house.get("id") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not (1 <= ht_id <= len(HOUSE_PRICES_BASE)):
+        return None
+    nids = HOUSE_TYPE_NEIGHBORHOODS.get(ht_id, [0])
+    nb_id = random.choice(nids) + 1
+    nb_name = NEIGHBORHOODS[nb_id - 1]
+
+    condition = random.choice(HOUSE_CONDITIONS)
+    mult = HOUSE_PRICE_VARIANTS[condition]
+    price = int(HOUSE_PRICES_BASE[ht_id - 1] * mult * random.uniform(0.85, 1.15))
+    price = max(10000, price // 1000 * 1000)
+    rent_price = max(100, int(price * random.uniform(0.005, 0.015)) // 100 * 100)
+
+    type_name = str(wiki_house.get("type_name") or "House").strip()
+    description = str(wiki_house.get("description") or "").strip()
+    if not description:
+        description = f"{type_name}. Состояние: {condition}."
+    else:
+        description = f"{description} Состояние: {condition}."
+    description = description[:380]
+
+    guid = f"wiki_house_{ht_id}_{nb_id}_{random.randint(100000, 999999)}"
+    return {
+        "house_type_id": ht_id,
+        "neighborhood_id": nb_id,
+        "type_name": type_name,
+        "neighborhood": nb_name,
+        "bedrooms": int(wiki_house.get("bedrooms") or 1),
+        "bathrooms": float(wiki_house.get("bathrooms") or 1.0),
+        "sqft": int(wiki_house.get("sqft") or 1000),
+        "description": description,
+        "price": price,
+        "rent_price": rent_price,
+        "condition": condition,
+        "guid": guid,
+        "photo_url": str(wiki_house.get("photo_url") or ""),
+        "wiki_url": str(wiki_house.get("wiki_url") or ""),
+    }
+
+
+async def pick_wiki_house() -> dict | None:
+    try:
+        wiki_items = await fetch_wiki_houses()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Wiki houses unavailable: %s", exc)
+        return None
+    with_photo = [h for h in wiki_items if h.get("photo_url")]
+    pool = with_photo or wiki_items
+    if not pool:
+        return None
+    random.shuffle(pool)
+    for item in pool:
+        house = build_wiki_house(item)
+        if house:
+            return house
+    return None
+
+
 def format_house_caption(house: dict, house_id: int) -> str:
     rent_line = f"🔑 ${house.get('rent_price', 0):,}/день в аренду\n" if house.get("rent_price", 0) > 0 else ""
+    wiki_line = ""
+    if house.get("wiki_url"):
+        wiki_line = f'\n📚 <a href="{html.escape(str(house["wiki_url"]), quote=True)}">Фото и описание на вики Greenville</a>'
     return (
-        f"🏠 <b>{house['type_name']}</b>\n"
-        f"📍 Район: <b>{house['neighborhood']}</b>\n"
+        f"🏠 <b>{html.escape(str(house['type_name']))}</b>\n"
+        f"📍 Район: <b>{html.escape(str(house['neighborhood']))}</b>\n"
         f"💰 ${house['price']:,}\n"
         f"{rent_line}"
         f"🛏 {house['bedrooms']} спальни | 🛁 {house['bathrooms']} ванны | 📐 {house['sqft']:,} кв.футов\n"
-        f"📝 {house['description']}\n"
+        f"📝 {html.escape(str(house.get('description') or ''))}"
+        f"{wiki_line}\n"
         f"🆔 Лот: <b>#{house_id}</b>"
     )
 
@@ -2319,14 +2534,13 @@ async def send_house(bot, chat_id: int, house: dict, message_thread_id: int | No
     house_id = await create_house_listing(
         chat_id, house["house_type_id"], house["neighborhood_id"],
         house["price"], house["guid"], house.get("rent_price", 0),
+        photo_url=house.get("photo_url", ""),
+        desc_override=house.get("description", ""),
     )
     caption = format_house_caption(house, house_id)
 
     try:
-        send_args = {"chat_id": chat_id, "text": caption, "parse_mode": "HTML"}
-        if message_thread_id:
-            send_args["message_thread_id"] = message_thread_id
-        await bot.send_message(**send_args)
+        await send_listing_card(bot, chat_id, caption, house.get("photo_url", ""), message_thread_id)
 
         await mark_listing_posted(house["guid"])
         return True
@@ -2341,6 +2555,12 @@ async def send_house(bot, chat_id: int, house: dict, message_thread_id: int | No
 
 
 async def post_new_house(bot, chat_id: int, message_thread_id: int | None = None) -> bool:
+    # Основной источник — страница Houses на вики Greenville (с фото).
+    wiki_house = await pick_wiki_house()
+    if wiki_house is not None:
+        return await send_house(bot, chat_id, wiki_house, message_thread_id)
+
+    # Резерв, если вики временно недоступна.
     for _ in range(50):
         house = generate_house()
         if not await is_listing_posted(house["guid"]):
@@ -2349,17 +2569,16 @@ async def post_new_house(bot, chat_id: int, message_thread_id: int | None = None
 
 
 async def force_post_house(bot, chat_id: int, message_thread_id: int | None = None) -> str:
-    house = generate_house()
+    house = await pick_wiki_house() or generate_house()
     house_id = await create_house_listing(
         chat_id, house["house_type_id"], house["neighborhood_id"],
         house["price"], house["guid"], house.get("rent_price", 0),
+        photo_url=house.get("photo_url", ""),
+        desc_override=house.get("description", ""),
     )
     caption = format_house_caption(house, house_id)
     try:
-        send_args = {"chat_id": chat_id, "text": caption, "parse_mode": "HTML"}
-        if message_thread_id:
-            send_args["message_thread_id"] = message_thread_id
-        await bot.send_message(**send_args)
+        await send_listing_card(bot, chat_id, caption, house.get("photo_url", ""), message_thread_id)
         await mark_listing_posted(house["guid"])
         return f"✅ #{house_id} {house['type_name']} — {house['neighborhood']}"
     except Exception as e:

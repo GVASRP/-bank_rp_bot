@@ -5,3 +5,8 @@ koyeb-bin/
 flyctl-bin/
 bank.db
 migrate_supabase.sql
+
+.venv/
+
+# Локальная инструкция с секретом (не коммитить)
+DEPLOY_FADEHOST.md

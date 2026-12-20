@@ -1,0 +1,16 @@
+.git
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env
+.env.*
+bank.db
+*.sqlite
+*.db
+migrate_supabase.sql
+koyeb-bin/
+flyctl-bin/
+.vscode/
+.idea/
+.venv
