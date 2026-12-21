@@ -5,6 +5,7 @@ __pycache__/
 *.pyd
 .env
 .env.*
+DEPLOY_*.md
 bank.db
 *.sqlite
 *.db
