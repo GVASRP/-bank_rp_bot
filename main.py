@@ -2,6 +2,8 @@ import asyncio
 import logging
 import os
 from datetime import datetime, timezone
+
+import aiohttp
 from aiohttp import web
 
 from aiogram import Bot, Dispatcher
@@ -9,7 +11,14 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.types import BufferedInputFile
 
-from config import BOT_TOKEN, BOT_PROXY, BACKUP_CHAT_ID, BACKUP_INTERVAL_HOURS
+from config import (
+    BOT_TOKEN,
+    BOT_PROXY,
+    BACKUP_CHAT_ID,
+    BACKUP_INTERVAL_HOURS,
+    KEEPALIVE_URL,
+    KEEPALIVE_INTERVAL_SECONDS,
+)
 from database import set_config, get_or_create_user, set_balance, get_db_backup_bytes
 from database import init_db, close_conn, get_known_chat_ids
 from handlers import router
@@ -23,7 +32,38 @@ logger = logging.getLogger(__name__)
 
 
 async def health_check(request):
-    return web.Response(text="OK")
+    return web.Response(text="OK", headers={"Cache-Control": "no-store"})
+
+
+async def keepalive_loop(url: str, interval: int):
+    """Пингует собственный публичный /health, чтобы Render не усыплял сервис.
+
+    Бесплатные web-сервисы Render засыпают после 15 минут без входящего HTTP.
+    Запрос идёт на публичный URL сервиса (RENDER_EXTERNAL_URL), поэтому для Render
+    это обычный входящий трафик, а уникальный query-параметр исключает кэширование.
+    """
+    target = url.rstrip("/") + "/health"
+    timeout = aiohttp.ClientTimeout(total=45, connect=15)
+    headers = {"User-Agent": "GVBankBot-SelfKeepalive/1.0", "Cache-Control": "no-cache"}
+    failures = 0
+    logger.info("Self-keepalive запущен: %s каждые %d сек.", target, interval)
+    while True:
+        request_url = f"{target}?ka={int(datetime.now(timezone.utc).timestamp())}"
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                async with session.get(request_url) as resp:
+                    await resp.read()
+                    if resp.status == 200:
+                        if failures:
+                            logger.info("Self-keepalive восстановился: HTTP 200")
+                        failures = 0
+                    else:
+                        failures += 1
+                        logger.warning("Self-keepalive получил HTTP %s от %s", resp.status, target)
+        except Exception as exc:  # noqa: BLE001
+            failures += 1
+            logger.warning("Self-keepalive ошибка #%d: %r", failures, exc)
+        await asyncio.sleep(interval)
 
 
 def _status_html():
@@ -176,6 +216,12 @@ async def main(skip_web=False):
 
     if not skip_web:
         await run_web_server()
+        if KEEPALIVE_URL.startswith(("http://", "https://")):
+            asyncio.create_task(keepalive_loop(KEEPALIVE_URL, KEEPALIVE_INTERVAL_SECONDS))
+        elif KEEPALIVE_URL:
+            logger.warning("Self-keepalive отключён: некорректный URL %r", KEEPALIVE_URL)
+        else:
+            logger.info("Self-keepalive отключён: не задан RENDER_EXTERNAL_URL/SELF_KEEPALIVE_URL")
 
     logger.info("Бот запущен! Версия %s", BOT_VERSION)
     try:

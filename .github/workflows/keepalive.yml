@@ -2,12 +2,29 @@ name: Keep Render bot awake
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    # Каждый час запускаем длинный keep-alive цикл; в очереди concurrency
+    # всегда остаётся только один актуальный запуск, который стартует сразу
+    # после завершения предыдущего.
+    - cron: '17 * * * *'
   workflow_dispatch:
+
+concurrency:
+  group: render-keepalive
+  cancel-in-progress: false
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 358
     steps:
-      - name: Ping health endpoint
-        run: curl -fsS --max-time 60 https://bank-rp-bot.onrender.com/health
+      - name: Ping health endpoint every 4 minutes
+        run: |
+          set -u
+          URL="https://bank-rp-bot.onrender.com/health"
+          # Работаем ~5 ч 40 мин, чтобы не упереться в лимит job 6 ч.
+          DEADLINE=$(( $(date +%s) + 5*3600 + 40*60 ))
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "$URL" || true)
+            echo "$(date -u '+%Y-%m-%d %H:%M:%S UTC') /health -> ${code:-ERR}"
+            sleep 240
+          done

@@ -18,6 +18,23 @@ except ValueError:
     BACKUP_INTERVAL_HOURS = 24.0
 
 
+def _resolve_keepalive_url() -> str:
+    url = (os.getenv("SELF_KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    if not url:
+        host = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
+        if host:
+            url = f"https://{host}"
+    return url
+
+
+# Self keepalive: free Render web services sleep after 15 min without inbound HTTP traffic.
+KEEPALIVE_URL = _resolve_keepalive_url()
+try:
+    KEEPALIVE_INTERVAL_SECONDS = max(60, int(os.getenv("SELF_KEEPALIVE_INTERVAL_SECONDS", "240")))
+except ValueError:
+    KEEPALIVE_INTERVAL_SECONDS = 240
+
+
 def _parse_int_set(raw: str) -> set[int]:
     values: set[int] = set()
     for part in (raw or "").replace(";", ",").split(","):
