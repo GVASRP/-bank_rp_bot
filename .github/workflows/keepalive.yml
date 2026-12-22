@@ -2,27 +2,134 @@ name: Keep Render bot awake
 
 on:
   schedule:
-    # Каждый час запускаем длинный keep-alive цикл; в очереди concurrency
-    # всегда остаётся только один актуальный запуск, который стартует сразу
-    # после завершения предыдущего.
+    # Каждый час ставим запуск в очередь; concurrency держит один running
+    # и один pending. Один запуск пингует /health ~34 часа (6 блоков по ~5ч38м).
     - cron: '17 * * * *'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 concurrency:
   group: render-keepalive
   cancel-in-progress: false
 
 jobs:
-  ping:
+  ping_1:  # block 1/6
     runs-on: ubuntu-latest
-    timeout-minutes: 358
+    timeout-minutes: 352
     steps:
-      - name: Ping health endpoint every 4 minutes
+      - name: Monthly repository activity heartbeat (prevent scheduled workflow auto-disable)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          API="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          AUTH=(-H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28")
+          code=$(curl -sS -o /tmp/hb.json -w '%{http_code}' "${AUTH[@]}" "$API/contents/last_heartbeat.txt?ref=keepalive-activity")
+          last=0; sha=""
+          if [ "$code" = "200" ]; then
+            last=$(jq -r .content /tmp/hb.json | base64 -d 2>/dev/null | head -1 || echo 0)
+            sha=$(jq -r .sha /tmp/hb.json)
+          else
+            bcode=$(curl -sS -o /tmp/ref.json -w '%{http_code}' "${AUTH[@]}" "$API/git/ref/heads/keepalive-activity")
+            if [ "$bcode" != "200" ]; then
+              main_sha=$(curl -fsS "${AUTH[@]}" "$API/git/ref/heads/main" | jq -r .object.sha)
+              curl -fsS -X POST "${AUTH[@]}" -H 'Content-Type: application/json' "$API/git/refs" \
+                -d "{\"ref\":\"refs/heads/keepalive-activity\",\"sha\":\"$main_sha\"}" >/dev/null
+            fi
+          fi
+          now=$(date +%s)
+          if [ $((now - ${last:-0})) -gt $((20*86400)) ]; then
+            content=$(printf '%s\n' "$now" | base64 -w0)
+            body="{\"message\":\"chore: keepalive activity heartbeat\",\"content\":\"$content\",\"branch\":\"keepalive-activity\""
+            if [ -n "$sha" ]; then body="$body,\"sha\":\"$sha\""; fi
+            body="$body}"
+            curl -fsS -X PUT "${AUTH[@]}" -H 'Content-Type: application/json' "$API/contents/last_heartbeat.txt" -d "$body" >/dev/null
+            echo "Heartbeat commit pushed"
+          else
+            echo "Heartbeat is fresh, skip"
+          fi
+      - name: Ping health endpoint every 4 minutes (block 1/6)
         run: |
           set -u
           URL="https://bank-rp-bot.onrender.com/health"
-          # Работаем ~5 ч 40 мин, чтобы не упереться в лимит job 6 ч.
-          DEADLINE=$(( $(date +%s) + 5*3600 + 40*60 ))
+          DEADLINE=$(( $(date +%s) + 5*3600 + 38*60 ))
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "$URL" || true)
+            echo "$(date -u '+%Y-%m-%d %H:%M:%S UTC') /health -> ${code:-ERR}"
+            sleep 240
+          done
+  ping_2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 352
+    needs: ping_1
+    steps:
+      - name: Ping health endpoint every 4 minutes (block 2/6)
+        run: |
+          set -u
+          URL="https://bank-rp-bot.onrender.com/health"
+          DEADLINE=$(( $(date +%s) + 5*3600 + 38*60 ))
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "$URL" || true)
+            echo "$(date -u '+%Y-%m-%d %H:%M:%S UTC') /health -> ${code:-ERR}"
+            sleep 240
+          done
+  ping_3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 352
+    needs: ping_2
+    steps:
+      - name: Ping health endpoint every 4 minutes (block 3/6)
+        run: |
+          set -u
+          URL="https://bank-rp-bot.onrender.com/health"
+          DEADLINE=$(( $(date +%s) + 5*3600 + 38*60 ))
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "$URL" || true)
+            echo "$(date -u '+%Y-%m-%d %H:%M:%S UTC') /health -> ${code:-ERR}"
+            sleep 240
+          done
+  ping_4:
+    runs-on: ubuntu-latest
+    timeout-minutes: 352
+    needs: ping_3
+    steps:
+      - name: Ping health endpoint every 4 minutes (block 4/6)
+        run: |
+          set -u
+          URL="https://bank-rp-bot.onrender.com/health"
+          DEADLINE=$(( $(date +%s) + 5*3600 + 38*60 ))
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "$URL" || true)
+            echo "$(date -u '+%Y-%m-%d %H:%M:%S UTC') /health -> ${code:-ERR}"
+            sleep 240
+          done
+  ping_5:
+    runs-on: ubuntu-latest
+    timeout-minutes: 352
+    needs: ping_4
+    steps:
+      - name: Ping health endpoint every 4 minutes (block 5/6)
+        run: |
+          set -u
+          URL="https://bank-rp-bot.onrender.com/health"
+          DEADLINE=$(( $(date +%s) + 5*3600 + 38*60 ))
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "$URL" || true)
+            echo "$(date -u '+%Y-%m-%d %H:%M:%S UTC') /health -> ${code:-ERR}"
+            sleep 240
+          done
+  ping_6:
+    runs-on: ubuntu-latest
+    timeout-minutes: 352
+    needs: ping_5
+    steps:
+      - name: Ping health endpoint every 4 minutes (block 6/6)
+        run: |
+          set -u
+          URL="https://bank-rp-bot.onrender.com/health"
+          DEADLINE=$(( $(date +%s) + 5*3600 + 38*60 ))
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
             code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "$URL" || true)
             echo "$(date -u '+%Y-%m-%d %H:%M:%S UTC') /health -> ${code:-ERR}"
